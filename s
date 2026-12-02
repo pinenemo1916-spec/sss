@@ -1516,8 +1516,9 @@ local SPECS = {
 
 	-- Scripts
 	{ "Decompile", true },
-	{ "DecompileTimeout", false }, -- seconds per script; false = 10 for native decompilers, 30 for HTTP hooks
-	{ "DecompileConcurrency", 16 }, -- decompiles in flight at once (native decompilers that yield)
+	{ "DecompileTimeout", false }, -- seconds per script; false = serial, no timeout, for native decompilers
+	{ "DecompileConcurrency", 4 }, -- hook workers; starts at 2, grows to this, hard max 6
+	{ "DecompileMaxTime", 600 }, -- seconds for the whole decompile pass; false = no limit
 	{ "DecompileIgnore", { "TextChatService" } },
 	{ "DecompileJobless", false },
 	{ "IgnoreDefaultPlayerScripts", true },
@@ -3222,15 +3223,17 @@ __modules["scripts"] = function()
 -- decompiler, or a loader's hook such as Oracle (an HTTP API). Hooks can return their
 -- error text as if it were source, so every result is checked before it is saved or cached.
 --
--- Native decompilers are blocking C calls that cannot be cancelled. Each one therefore runs
--- on its own thread and is *abandoned* (never cancelled) when it overruns, because
--- task.cancel inside a native decompiler crashes Volt. Three things keep that safe:
---   * abandoned threads are counted, and a worker waits for a free slot before spawning
---     another, so they cannot pile up without limit;
---   * the worker count is capped low for native decompilers and halved again on repeated
---     timeouts;
---   * past a few timeouts the backend is treated as slow: long timeout, no retry pass.
--- A deadline bounds the whole thing so a wedged decompiler can never hang the save.
+-- Two backends, two strategies, chosen so the thread count can never explode:
+--
+--   native  A blocking C call on the single Lua state. Several at once give no real speedup
+--           and each one is a thread that cannot be cancelled (task.cancel inside a native
+--           decompiler crashes Volt). So: one at a time, directly on the save thread, no
+--           spawned threads, no timeouts. Bounded by DecompileMaxTime instead.
+--   hook    A request that yields. Runs on its own thread with a timeout, but the pool starts
+--           at 2 and only grows to 6 after a run of successes, so 16 workers can never fire
+--           at once at t=0.
+--
+-- Either way the pass is wrapped, so nothing in the decompiler can abort the save.
 local Env = require("env")
 local Log = require("log")
 local Util = require("util")
@@ -3248,15 +3251,16 @@ end
 
 local state
 
--- Live decompile threads, and a generation counter so threads from an earlier save cannot
--- decrement this one's count.
 local live, runId = 0, 0
-local CAPACITY_GRACE = 20 -- seconds to wait for a slot before spawning anyway
+local CAPACITY_GRACE = 20
 local SLOW_TIMEOUT = 120
 local MAX_RETRIES = 40
+local MAX_HOOK_WORKERS = 6
+local START_WORKERS = 2
+local GIVE_UP_STREAK = 20
 
 -- Provider identification ------------------------------------------------------------------
-local KNOWN_PROVIDERS = { -- substring of a URL or name inside the hook -> label, kind (for run stats)
+local KNOWN_PROVIDERS = {
 	{ "oracle.mshq.dev", "Oracle", "oracle" },
 	{ "oracle", "Oracle", "oracle" },
 	{ "lua.expert", "lua.expert", "lua_expert" },
@@ -3282,7 +3286,6 @@ local function isNative(f)
 	return false
 end
 
--- Strings a hook holds (constants and upvalues), lowercased, for provider detection.
 local function hookStrings(f)
 	local strings = {}
 	local debugLib = debug
@@ -3301,16 +3304,12 @@ local function hookStrings(f)
 	return strings
 end
 
--- Returns the label for the installed decompile(), whether it is a native C function, and a
--- fixed kind word for run statistics (a user-chosen name is never sent).
 local function identify(f, options)
 	local native = isNative(f)
 	local namedKind = native and "native" or "named_hook"
 	if type(options.DecompilerName) == "string" and options.DecompilerName ~= "" then
 		return options.DecompilerName, native, namedKind
 	end
-	-- Registration convention kept from 1.x:
-	-- getgenv().__SaveInstanceDecompiler = { Name = "Oracle", Function = getgenv().decompile }
 	local registered = genv.__SaveInstanceDecompiler
 	if type(registered) == "table" and registered.Function == f and type(registered.Name) == "string" then
 		return registered.Name, native, namedKind
@@ -3332,7 +3331,7 @@ end
 local KEY_TEXT = { "key has expired", "expired key", "not redeemed", "invalid key", "invalid api key", "unauthorized", "unauthorised" }
 local QUOTA_TEXT = { "quota", "out of credits", "out of requests", "insufficient credits", "insufficient balance", "no credits left", "no requests left" }
 local RATE_TEXT = { "rate limit", "rate-limit", "ratelimit", "too many requests", "too many concurrent", "slow down" }
-local STUBS = { -- placeholder "sources" providers return instead of failing
+local STUBS = {
 	"-- decompilation failed",
 	"-- update the decompiling script",
 	"-- something went wrong when decompiling",
@@ -3350,14 +3349,12 @@ local function containsAny(text, list)
 	return false
 end
 
-local function scrub(text) -- providers sometimes echo the request URL, key included
+local function scrub(text)
 	text = string.gsub(tostring(text), "([?&]key=)[^&%s\"']+", "%1***")
 	text = string.gsub(text, "[%c]", " ")
 	return string.sub(text, 1, 160)
 end
 
--- nil when `source` looks like decompiled code; otherwise kind, message where kind is
--- "fatal" (stop decompiling: key or quota), "rate" (back off and retry) or "failed".
 local function classify(source)
 	if type(source) ~= "string" or string.match(source, "^%s*$") then
 		return "failed", "decompiler returned nothing"
@@ -3372,7 +3369,6 @@ local function classify(source)
 		return (containsAny(head, RATE_TEXT) or string.find(head, "1015", 1, true)) and "rate" or "failed",
 			"the provider returned a web page instead of source"
 	end
-	-- Error bodies are one short line of prose or a small JSON object; code is not.
 	if #source <= 300 and not string.find(source, "\n", 1, true)
 		and not string.find(head, "^%s*return[%s%(]") and not string.find(head, "^%s*local%s") then
 		if containsAny(head, KEY_TEXT) or containsAny(head, QUOTA_TEXT) then
@@ -3387,13 +3383,9 @@ local function classify(source)
 end
 Scripts.classify = classify
 
--- Calling the provider --------------------------------------------------------------------
--- Runs f on its own thread and waits up to `timeout` seconds. A thread that overruns is
--- abandoned, never cancelled: task.cancel on a thread inside a native decompiler crashes
--- Volt. A late result is simply ignored, and its slot is returned when it does finish.
+-- Hook calls only. Own thread, waited on with a timeout, abandoned (never cancelled) when it
+-- overruns. `live` is capped so abandoned threads cannot stack up.
 local function callWithTimeout(timeout, f, ...)
-	-- Never let abandoned threads grow without bound: wait for a slot first. If everything
-	-- in flight is wedged, spawn anyway after a grace period rather than stall forever.
 	local capacity = math.max(2, (state.concurrency or 1) * 2)
 	local waited = 0
 	while live >= capacity and waited < CAPACITY_GRACE do
@@ -3421,8 +3413,6 @@ local function callWithTimeout(timeout, f, ...)
 	return table.unpack(box.result, 1, box.result.n)
 end
 
--- lua.expert free API. Requests are spaced by DecompilerApiGap seconds (it rejects bursts)
--- and `request` is called directly: some executors' request misbehaves in spawned threads.
 local nextRequestAt = 0
 local function apiDecompile(_, bytecode)
 	local wait = nextRequestAt - os.clock()
@@ -3438,7 +3428,7 @@ local function apiDecompile(_, bytecode)
 	})
 	if type(response) == "table" and type(response.Body) == "string" then
 		if response.StatusCode == 200 or response.StatusCode == 429 then
-			return response.Body -- a 429 body is classified as a rate limit
+			return response.Body
 		end
 	end
 	error(string.format("HTTP %s", tostring(type(response) == "table" and response.StatusCode or "no response")), 0)
@@ -3450,13 +3440,16 @@ function Scripts.begin(options)
 	state = {
 		options = options,
 		results = {},
-		byHash = {}, -- [bytecode hash] = { source, by, fresh } | { failure }
-		keys = {}, -- [script] = bytecode hash, filled by prepare()
+		byHash = {},
+		keys = {},
 		stats = { total = 0, decompiled = 0, cached = 0, failed = 0, server = 0, unavailable = 0 },
 		runId = runId,
+		mode = "off",
 	}
 	local hook = currentDecompile()
 	state.kind = "none"
+	local explicitTimeout = tonumber(options.DecompileTimeout)
+
 	if not options.Decompile then
 		state.label, state.kind = "off (Decompile = false)", "off"
 	elseif hook then
@@ -3465,21 +3458,19 @@ function Scripts.begin(options)
 		state.backend = function(script)
 			return hook(script)
 		end
-		state.spawn, state.native, state.label = true, native, label
-		local wanted = math.floor(tonumber(options.DecompileConcurrency) or 8)
-		if native then
-			-- Native decompiles block their thread and share the executor's Lua state; more
-			-- than a handful at once crashes most executors. Remote hooks are I/O bound.
-			wanted = math.min(wanted, 8)
+		state.label = label
+		if native and not explicitTimeout then
+			-- Serial, direct, no threads, no timeout. The crash-proof path.
+			state.mode, state.spawn, state.concurrency, state.timeout = "direct", false, 1, math.huge
+		else
+			state.mode, state.spawn = "threaded", true
+			state.concurrency = math.clamp(math.floor(tonumber(options.DecompileConcurrency) or START_WORKERS), 1, MAX_HOOK_WORKERS)
+			state.timeout = explicitTimeout or 30
 		end
-		state.concurrency = math.clamp(wanted, 1, 64)
-		-- Native calls cannot be cancelled, so abandoning them early only wastes a thread:
-		-- give them room. A hook that overruns is caught by the circuit breaker instead.
-		state.timeout = tonumber(options.DecompileTimeout) or 30
 	elseif options.DecompilerFallback and Env.request and Env.getscriptbytecode then
-		state.backend, state.spawn, state.concurrency, state.label = apiDecompile, false, 1, "lua.expert API"
-		state.kind = "lua_expert_api"
-		state.timeout = tonumber(options.DecompileTimeout) or 30
+		state.mode, state.backend, state.spawn = "threaded", apiDecompile, false
+		state.concurrency, state.label, state.kind = 1, "lua.expert API", "lua_expert_api"
+		state.timeout = explicitTimeout or 30
 	else
 		state.label = "unavailable on this executor"
 	end
@@ -3494,12 +3485,10 @@ function Scripts.stoppedReason()
 	return state and state.stopped
 end
 
--- A fixed word naming the decompiler kind, for run statistics.
 function Scripts.providerKind()
 	return state and state.kind or "none"
 end
 
--- "client" scripts carry bytecode on this client; "server" ones never do.
 function Scripts.kind(script)
 	if script:IsA("ModuleScript") or script:IsA("LocalScript") then
 		return "client"
@@ -3512,12 +3501,10 @@ function Scripts.kind(script)
 	return "client"
 end
 
--- Calls the provider once. Returns kind, sourceOrMessage where kind is "ok", "fatal",
--- "rate" or "failed".
-local function attempt(script, bytecode, timeout)
+local function attempt(script, bytecode)
 	local ok, source
 	if state.spawn then
-		ok, source = callWithTimeout(timeout, state.backend, script, bytecode)
+		ok, source = callWithTimeout(state.timeout, state.backend, script, bytecode)
 	else
 		ok, source = pcall(state.backend, script, bytecode)
 	end
@@ -3539,7 +3526,7 @@ local function cachedEntry(key)
 	if state.options.ScriptCache then
 		entry = CACHE[key]
 		if entry and classify(entry.source) then
-			CACHE[key] = nil -- written by an older build that cached error text
+			CACHE[key] = nil
 			return nil
 		end
 	end
@@ -3592,7 +3579,7 @@ local function resolve(script)
 				result = { note = "decompile failed: " .. known.failure }
 			elseif known then
 				if known.fresh then
-					known.fresh = nil -- the first script with this bytecode counts as the decompile
+					known.fresh = nil
 					stats.decompiled += 1
 					result = { source = known.source, note = "decompiled with " .. known.by }
 				else
@@ -3606,7 +3593,7 @@ local function resolve(script)
 				stats.failed += 1
 				result = { note = "not decompiled: " .. state.label .. " stopped (" .. state.stopped .. ")" }
 			else
-				local kind, value = attempt(script, bytecode, state.timeout)
+				local kind, value = attempt(script, bytecode)
 				if kind == "ok" then
 					remember(key, value)
 					state.byHash[key].fresh = nil
@@ -3629,45 +3616,50 @@ local function resolve(script)
 	return result
 end
 
--- Decompiles everything in `list` before the save, so writing never stalls and progress
--- can be shown. Each distinct bytecode is decompiled once.
--- onProgress(done, total, label)
-function Scripts.prepare(list, onProgress)
-	local options = state.options
-	if not state.backend or options.DecompileJobless then
-		return
-	end
-
-	-- 1. Bytecode + hash for every client script (cheap), keeping one job per bytecode.
-	local jobs, queued = {}, {}
-	for i, script in list do
-		if Scripts.kind(script) == "client" then
-			local ok, bytecode = pcall(Env.getscriptbytecode, script)
-			if ok and type(bytecode) == "string" and bytecode ~= "" then
-				local key = Env.hash(bytecode)
-				state.keys[script] = key
-				if not queued[key] and not cachedEntry(key) then
-					queued[key] = true
-					table.insert(jobs, { key = key, script = script, bytecode = bytecode })
-				end
+local function prepareDirect(jobs, onProgress, deadline)
+	local total = #jobs
+	local streak, lastMessage = 0, nil
+	for i, job in jobs do
+		if state.stopped then
+			break
+		end
+		if deadline and os.clock() > deadline then
+			stop("time limit reached")
+			break
+		end
+		onProgress(i - 1, total, state.label)
+		local kind, value = attempt(job.script, job.bytecode)
+		if kind == "ok" then
+			remember(job.key, value)
+			streak, lastMessage = 0, nil
+		else
+			state.byHash[job.key] = { failure = value }
+			Log.debug("decompile failed:", Util.path(job.script), value)
+			if kind == "fatal" then
+				stop(value)
+			end
+			if value == lastMessage then
+				streak += 1
+			else
+				streak, lastMessage = 1, value
+			end
+			if streak >= GIVE_UP_STREAK then
+				stop(string.format("%d identical failures in a row (%s)", streak, value))
 			end
 		end
-		if i % 250 == 0 then
-			onProgress(0, #list, "reading bytecode")
-			Util.yield()
-		end
+		Util.step()
 	end
+	onProgress(total, total, state.label)
+end
 
-	-- 2. Worker pool. `limit` is how many may be in flight: it halves on a rate limit or on
-	-- repeated timeouts and creeps back up after a run of successes. A key or quota error
-	-- stops everything, as does the overall deadline.
+local function prepareThreaded(jobs, onProgress, deadline, maxTime)
 	local total, done = #jobs, 0
 	local queue, head, requeued = jobs, 1, {}
-	local limit, inflight, cooldownUntil, backoff, streak = state.concurrency, 0, 0, 2, 0
+	-- Start narrow: the first frames are what used to crash the executor.
+	local limit = math.min(START_WORKERS, state.concurrency)
+	local inflight, cooldownUntil, backoff, streak = 0, 0, 2, 0
 	local timeout = state.timeout
 	local timeouts = 0
-	local maxTime = tonumber(options.DecompileMaxTime) or 600
-	local deadline = maxTime > 0 and (os.clock() + maxTime) or nil
 
 	local function finish(job, kind, value)
 		if kind == "ok" then
@@ -3689,14 +3681,13 @@ function Scripts.prepare(list, onProgress)
 	end
 
 	local function handle(job)
-		local kind, value = attempt(job.script, job.bytecode, timeout)
+		local kind, value = attempt(job.script, job.bytecode)
 		if kind == "rate" then
 			job.rateRetries = (job.rateRetries or 0) + 1
 			streak = 0
 			if job.rateRetries <= 6 then
 				limit = math.max(1, limit // 2)
 				cooldownUntil = math.max(cooldownUntil, os.clock() + backoff)
-				Log.debug(string.format("rate limited (%s); %d in flight, waiting %gs", value, limit, backoff))
 				backoff = math.min(backoff * 2, 30)
 				table.insert(requeued, job)
 				return
@@ -3704,25 +3695,20 @@ function Scripts.prepare(list, onProgress)
 		elseif kind == "fatal" then
 			stop(value)
 		elseif kind == "failed" and string.find(value, "timed out", 1, true) then
-			-- Overruns mean the decompiler is being asked for too much at once. Back off
-			-- instead of letting abandoned threads stack up.
 			timeouts += 1
 			streak = 0
 			if limit > 1 and timeouts % 2 == 0 then
 				limit = math.max(1, limit // 2)
-				Log.debug(string.format("decompiles overrunning (%s); %d at a time now", value, limit))
 			end
 			if timeouts >= 4 and not state.slow then
-				state.slow = true
-				timeout = SLOW_TIMEOUT
-				state.timeout = timeout
+				state.slow, timeout, state.timeout = true, SLOW_TIMEOUT, SLOW_TIMEOUT
 				Log.warn(string.format("%s is slow here (%s); using a %gs timeout and skipping the retry pass",
 					state.label, value, timeout))
 			end
 		elseif kind == "ok" then
 			backoff = 2
 			streak += 1
-			if streak >= 40 and limit < state.concurrency then
+			if streak >= 25 and limit < state.concurrency then
 				limit += 1
 				streak = 0
 			end
@@ -3732,7 +3718,6 @@ function Scripts.prepare(list, onProgress)
 
 	local active = 0
 	local function worker()
-		-- Never let an error in here leave `active` stranded: the pool would spin forever.
 		pcall(function()
 			while not state.stopped do
 				if deadline and os.clock() > deadline then
@@ -3752,29 +3737,21 @@ function Scripts.prepare(list, onProgress)
 				inflight += 1
 				pcall(handle, job)
 				inflight -= 1
-				Util.step() -- a synchronous native decompiler must not hold the frame
+				Util.step()
 			end
 		end)
 		active -= 1
 	end
 
-	if state.concurrency <= 1 then
-		active = 1
-		worker() -- API backends: one request at a time, on this thread
-	else
-		for _ = 1, math.min(state.concurrency, total) do
-			active += 1
-			task.spawn(worker)
-		end
+	for _ = 1, math.min(limit, total) do
+		active += 1
+		task.spawn(worker)
 	end
 	while active > 0 do
-		onProgress(done, total, limit < state.concurrency and string.format("%s, slowed to %d at a time", state.label, limit) or state.label)
+		onProgress(done, total, limit < state.concurrency and string.format("%s, %d at a time", state.label, limit) or state.label)
 		task.wait()
 	end
 
-	-- 3. With many jobs queued inside a provider, a slow script can miss its deadline
-	-- without being stuck. Give plain failures one more try on their own, with more time.
-	-- Skipped once the backend is known slow, and capped so it cannot dominate the save.
 	if not state.stopped and state.spawn and state.concurrency > 1 and not state.slow then
 		local retry = {}
 		for _, job in jobs do
@@ -3795,7 +3772,7 @@ function Scripts.prepare(list, onProgress)
 				break
 			end
 			onProgress(i, #retry, "retrying slow scripts")
-			local kind, value = attempt(job.script, job.bytecode, math.min(timeout * 3, SLOW_TIMEOUT))
+			local kind, value = attempt(job.script, job.bytecode)
 			if kind == "ok" then
 				remember(job.key, value)
 			else
@@ -3808,6 +3785,39 @@ function Scripts.prepare(list, onProgress)
 		end
 	end
 	onProgress(total, total, state.label)
+end
+
+local function preparePass(list, onProgress)
+	if not state.backend or state.options.DecompileJobless then
+		return
+	end
+
+	local jobs, queued = {}, {}
+	for i, script in list do
+		if Scripts.kind(script) == "client" then
+			local ok, bytecode = pcall(Env.getscriptbytecode, script)
+			if ok and type(bytecode) == "string" and bytecode ~= "" then
+				local key = Env.hash(bytecode)
+				state.keys[script] = key
+				if not queued[key] and not cachedEntry(key) then
+					queued[key] = true
+					table.insert(jobs, { key = key, script = script, bytecode = bytecode })
+				end
+			end
+		end
+		if i % 250 == 0 then
+			onProgress(0, #list, "reading bytecode")
+			Util.yield()
+		end
+	end
+
+	local maxTime = tonumber(state.options.DecompileMaxTime) or 600
+	local deadline = maxTime > 0 and (os.clock() + maxTime) or nil
+	if state.mode == "direct" then
+		prepareDirect(jobs, onProgress, deadline)
+	else
+		prepareThreaded(jobs, onProgress, deadline, maxTime)
+	end
 
 	local failed = 0
 	for _, job in jobs do
@@ -3816,15 +3826,29 @@ function Scripts.prepare(list, onProgress)
 			failed += 1
 		end
 	end
-	return { unique = total, failed = failed, stopped = state.stopped }
+	return { unique = #jobs, failed = failed, stopped = state.stopped }
 end
 
--- Final Source text for a script.
+function Scripts.prepare(list, onProgress)
+	if not state or not state.backend or state.options.DecompileJobless then
+		return
+	end
+	local ok, result = pcall(preparePass, list, onProgress)
+	if not ok then
+		stop("internal error: " .. tostring(result))
+		Log.debug("decompile pass error:", result)
+	end
+	return ok and result or nil
+end
+
 function Scripts.source(script, ignored)
 	if ignored then
 		return "-- SaveInstance 420 Edition: skipped by DecompileIgnore\n"
 	end
-	local result = resolve(script)
+	local ok, result = pcall(resolve, script)
+	if not ok then
+		return "-- SaveInstance 420 Edition: could not read this script (" .. tostring(result) .. ")\n"
+	end
 	local source = "-- SaveInstance 420 Edition: " .. result.note .. "\n"
 	if result.source then
 		source ..= result.source
