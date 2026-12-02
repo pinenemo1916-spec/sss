@@ -1519,6 +1519,7 @@ local SPECS = {
 	{ "DecompileTimeout", false }, -- seconds per script; false = serial, no timeout, for native decompilers
 	{ "DecompileConcurrency", 4 }, -- hook workers; starts at 2, grows to this, hard max 6
 	{ "DecompileMaxTime", 600 }, -- seconds for the whole decompile pass; false = no limit
+	{ "DecompileMemory", 48 }, -- MB of decompiled source to hold; past it the rest is saved without source
 	{ "DecompileIgnore", { "TextChatService" } },
 	{ "DecompileJobless", false },
 	{ "IgnoreDefaultPlayerScripts", true },
@@ -3223,15 +3224,15 @@ __modules["scripts"] = function()
 -- decompiler, or a loader's hook such as Oracle (an HTTP API). Hooks can return their
 -- error text as if it were source, so every result is checked before it is saved or cached.
 --
--- Two backends, two strategies, chosen so the thread count can never explode:
+-- Two backends, two strategies, chosen so the process can never be overloaded:
 --
 --   native  A blocking C call on the single Lua state. Several at once give no real speedup
 --           and each one is a thread that cannot be cancelled (task.cancel inside a native
 --           decompiler crashes Volt). So: one at a time, directly on the save thread, no
---           spawned threads, no timeouts. Bounded by DecompileMaxTime instead.
+--           spawned threads, no timeouts. Paused every few scripts so the executor can
+--           collect garbage, and bounded by DecompileMaxTime and DecompileMemory.
 --   hook    A request that yields. Runs on its own thread with a timeout, but the pool starts
---           at 2 and only grows to 6 after a run of successes, so 16 workers can never fire
---           at once at t=0.
+--           at 2 and only grows to 6 after a run of successes.
 --
 -- Either way the pass is wrapped, so nothing in the decompiler can abort the save.
 local Env = require("env")
@@ -3258,6 +3259,7 @@ local MAX_RETRIES = 40
 local MAX_HOOK_WORKERS = 6
 local START_WORKERS = 2
 local GIVE_UP_STREAK = 20
+local PAUSE_EVERY = 4 -- scripts between explicit breathers in serial mode
 
 -- Provider identification ------------------------------------------------------------------
 local KNOWN_PROVIDERS = {
@@ -3445,6 +3447,7 @@ function Scripts.begin(options)
 		stats = { total = 0, decompiled = 0, cached = 0, failed = 0, server = 0, unavailable = 0 },
 		runId = runId,
 		mode = "off",
+		bytes = 0,
 	}
 	local hook = currentDecompile()
 	state.kind = "none"
@@ -3539,6 +3542,7 @@ local function remember(key, source)
 	if state.options.ScriptCache then
 		CACHE[key] = { source = source, by = state.label }
 	end
+	state.bytes += #source
 end
 
 local function stop(message)
@@ -3616,7 +3620,7 @@ local function resolve(script)
 	return result
 end
 
-local function prepareDirect(jobs, onProgress, deadline)
+local function prepareDirect(jobs, onProgress, deadline, budget)
 	local total = #jobs
 	local streak, lastMessage = 0, nil
 	for i, job in jobs do
@@ -3625,6 +3629,10 @@ local function prepareDirect(jobs, onProgress, deadline)
 		end
 		if deadline and os.clock() > deadline then
 			stop("time limit reached")
+			break
+		end
+		if state.bytes > budget then
+			stop(string.format("memory limit reached (%d MB of source)", math.floor(budget / 1048576)))
 			break
 		end
 		onProgress(i - 1, total, state.label)
@@ -3647,7 +3655,13 @@ local function prepareDirect(jobs, onProgress, deadline)
 				stop(string.format("%d identical failures in a row (%s)", streak, value))
 			end
 		end
-		Util.step()
+		-- A real pause now and then, so the executor can collect the garbage each
+		-- decompile leaves behind instead of growing until it dies.
+		if i % PAUSE_EVERY == 0 then
+			task.wait()
+		else
+			Util.step()
+		end
 	end
 	onProgress(total, total, state.label)
 end
@@ -3813,8 +3827,9 @@ local function preparePass(list, onProgress)
 
 	local maxTime = tonumber(state.options.DecompileMaxTime) or 600
 	local deadline = maxTime > 0 and (os.clock() + maxTime) or nil
+	local budget = (tonumber(state.options.DecompileMemory) or 48) * 1048576
 	if state.mode == "direct" then
-		prepareDirect(jobs, onProgress, deadline)
+		prepareDirect(jobs, onProgress, deadline, budget)
 	else
 		prepareThreaded(jobs, onProgress, deadline, maxTime)
 	end
